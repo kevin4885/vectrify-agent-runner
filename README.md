@@ -32,6 +32,11 @@ sudo bash install.sh
 >
 > Downloading first and running the local file with `sudo bash install.sh` avoids both problems and is the only supported method.
 
+**Windows requires PowerShell 7 (`pwsh`), installed machine-wide, before you install the runner.** The runner refuses to start without it, and Windows PowerShell 5.1 is not enough:
+```powershell
+winget install --id Microsoft.PowerShell --source winget --scope machine
+```
+
 **Windows — open PowerShell as Administrator, then:**
 ```powershell
 iwr -useb https://github.com/kevin4885/vectrify-agent-runner/releases/latest/download/install.ps1 | iex
@@ -273,8 +278,12 @@ The key was deleted or the runner was deactivated. Create a new runner and updat
 **`path is outside the workspace root`**
 The agent tried to access a file outside `workspace_root`. Widen `workspace_root` in the config to cover all the directories you want the agent to reach.
 
-**Shell commands fail on Windows**
-Verify PowerShell is available: `powershell -Command "Get-Host"`. The runner uses `powershell -NoProfile -NonInteractive -Command "..."` internally.
+**Runner won't start on Windows: `PowerShell 7 (pwsh) was not found on PATH`**
+Check that the **machine** PATH has it (the service does not see your user PATH):
+```powershell
+[Environment]::GetEnvironmentVariable("Path","Machine") -split ";" | Where-Object { Test-Path (Join-Path $_ "pwsh.exe") }
+```
+If this prints nothing, run `winget install --id Microsoft.PowerShell --source winget --scope machine`. Then restart the service (reboot if it still fails). The runner uses `pwsh -NoProfile -NonInteractive -Command "..."` internally.
 
 **Connection keeps dropping**
 Set `log_level: debug` and check the logs. Verify outbound port 443 to `api.vectrify.ai` is not blocked by a firewall or proxy.
