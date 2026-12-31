@@ -44,7 +44,11 @@ package executor
 //     -Encoding UTF8 (files with a BOM are still detected; an explicit
 //     -Encoding still wins). Write-side defaults are deliberately NOT
 //     changed: UTF8 on PowerShell 5.1 writes a BOM.
-//   - Console input/output encoding is forced to UTF-8 (pre-existing).
+//   - Console input/output encoding is forced to BOM-less UTF-8, so text
+//     piped into native programs carries no BOM.
+//   - A failed cd / Set-Location / Push-Location stops the command (exit 1)
+//     instead of letting the rest run in the wrong directory.
+//   - Children get PYTHONUTF8=1 (unless set), so Python prints UTF-8.
 
 import (
 	"fmt"
@@ -58,8 +62,14 @@ import (
 
 // winUTF8Preamble forces UTF-8 for console I/O so Unicode in file content
 // (em dashes, box drawing, ...) is not mangled by the system code page.
-const winUTF8Preamble = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
-	"$OutputEncoding = [System.Text.Encoding]::UTF8; "
+//
+// The encodings are BOM-less (UTF8Encoding $false). [System.Text.Encoding]::UTF8
+// carries a BOM preamble, and PowerShell 5.1 writes $OutputEncoding's preamble
+// at the start of every pipe into a native program, so
+// `'{"a":1}' | python -c "json.load(sys.stdin)"` received EF BB BF first and
+// failed to parse.
+const winUTF8Preamble = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; " +
+	"$OutputEncoding = New-Object System.Text.UTF8Encoding $false; "
 
 // winReadDefaults makes the read-side cmdlets treat BOM-less files as UTF-8.
 const winReadDefaults = "$PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8'; " +
@@ -69,11 +79,24 @@ const winReadDefaults = "$PSDefaultParameterValues['Get-Content:Encoding'] = 'UT
 // keep [Environment]::CurrentDirectory in step. Everything is in try/catch:
 // if anything here fails the command still runs, just without the sync.
 // Contains no double quotes (see the file comment).
+//
+// Set-Location and Push-Location (and so cd, chdir, sl, pushd) also stop the
+// command when the directory change fails: a failed cd used to be a
+// non-terminating error, so the rest of the script silently ran in the
+// default working directory and wrote files in the wrong place. The proxy
+// injects -ErrorAction Stop ONLY when the caller passed no -ErrorAction and
+// $ErrorActionPreference is still the default 'Continue', so try/catch,
+// -ErrorAction SilentlyContinue and a user-chosen preference keep their
+// existing behaviour. The resulting terminating error gives exit code 1.
+// Pop-Location is left as it was (popping an empty stack is harmless).
 const winLocationSync = "foreach ($__n in 'Set-Location','Push-Location','Pop-Location') { try { " +
 	"$__c = $ExecutionContext.InvokeCommand.GetCommand('Microsoft.PowerShell.Management\\' + $__n, 'Cmdlet'); " +
 	"$__b = [System.Management.Automation.ProxyCommand]::Create((New-Object System.Management.Automation.CommandMetadata $__c)); " +
 	"$__b = $__b.Replace('$steppablePipeline.End()', '$steppablePipeline.End(); try { [Environment]::CurrentDirectory = " +
 	"(Microsoft.PowerShell.Management\\Get-Location -PSProvider FileSystem).ProviderPath } catch {}'); " +
+	"if ($__n -ne 'Pop-Location') { $__b = $__b.Replace('$wrappedCmd = $ExecutionContext', " +
+	"'if (-not $PSBoundParameters.ContainsKey(''ErrorAction'') -and $ErrorActionPreference -eq ''Continue'') " +
+	"{ $PSBoundParameters[''ErrorAction''] = ''Stop'' }; $wrappedCmd = $ExecutionContext') }; " +
 	"Set-Item -Path ('Function:\\global:' + $__n) -Value ([scriptblock]::Create($__b)) } catch {} }; " +
 	"Remove-Variable __n,__c,__b -ErrorAction SilentlyContinue; "
 
@@ -137,14 +160,30 @@ const winBootstrapFmt = "$__vecF = '%s'; " +
 // even set to empty — the user's value wins. Keys compare case-insensitively
 // (Windows environment names are case-insensitive). FORCE_COLOR is
 // deliberately never set: some tools treat any value as "force colour on".
+//
+// PYTHONUTF8=1 is added the same way, unless PYTHONUTF8 or PYTHONIOENCODING
+// is already defined (even empty): without it Python on Windows encodes
+// stdout as cp1252 and crashes printing em dashes or emoji, although the
+// console preamble already decodes the output as UTF-8.
 func shellEnv() []string {
 	env := os.Environ()
+	hasNoColor, hasPyUTF8 := false, false
 	for _, kv := range env {
-		if key, _, _ := strings.Cut(kv, "="); strings.EqualFold(key, "NO_COLOR") {
-			return env
+		key, _, _ := strings.Cut(kv, "=")
+		switch {
+		case strings.EqualFold(key, "NO_COLOR"):
+			hasNoColor = true
+		case strings.EqualFold(key, "PYTHONUTF8"), strings.EqualFold(key, "PYTHONIOENCODING"):
+			hasPyUTF8 = true
 		}
 	}
-	return append(env, "NO_COLOR=1")
+	if !hasNoColor {
+		env = append(env, "NO_COLOR=1")
+	}
+	if !hasPyUTF8 {
+		env = append(env, "PYTHONUTF8=1")
+	}
+	return env
 }
 
 // scriptFilePrefix / staleScriptAge: command files are normally deleted by

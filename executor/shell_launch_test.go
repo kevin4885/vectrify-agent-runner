@@ -447,11 +447,13 @@ func TestShellEnv_NoColorRules(t *testing.T) {
 	t.Run("inherited env is preserved and FORCE_COLOR untouched", func(t *testing.T) {
 		unsetenv(t, "NO_COLOR")
 		unsetenv(t, "FORCE_COLOR")
+		unsetenv(t, "PYTHONUTF8")
+		unsetenv(t, "PYTHONIOENCODING")
 		t.Setenv("VEC_P2_MARKER", "keepme")
 		env := shellEnv()
-		want := len(os.Environ()) + 1
+		want := len(os.Environ()) + 2
 		if len(env) != want {
-			t.Errorf("len(env) = %d, want %d (inherited + NO_COLOR)", len(env), want)
+			t.Errorf("len(env) = %d, want %d (inherited + NO_COLOR + PYTHONUTF8)", len(env), want)
 		}
 		found := false
 		for _, kv := range env {
@@ -555,6 +557,141 @@ func TestShellRun_Windows_NoColorEnvReachesChild(t *testing.T) {
 	out, code = runShell(t, probe, dir)
 	if code != 0 || !strings.Contains(out, "NC=[custom] FC=[]") {
 		t.Errorf("custom: code=%d out=%q, want NC=[custom] FC=[]", code, out)
+	}
+}
+
+func TestShellEnv_PythonUTF8Rules(t *testing.T) {
+	get := func(env []string, name string) (n int, val string) {
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, name) {
+				n++
+				val = v
+			}
+		}
+		return
+	}
+	t.Run("unset adds PYTHONUTF8=1", func(t *testing.T) {
+		unsetenv(t, "PYTHONUTF8")
+		unsetenv(t, "PYTHONIOENCODING")
+		if n, v := get(shellEnv(), "PYTHONUTF8"); n != 1 || v != "1" {
+			t.Errorf("PYTHONUTF8 entries=%d value=%q, want 1 entry of 1", n, v)
+		}
+	})
+	t.Run("user PYTHONUTF8 wins", func(t *testing.T) {
+		unsetenv(t, "PYTHONIOENCODING")
+		t.Setenv("PYTHONUTF8", "0")
+		if n, v := get(shellEnv(), "PYTHONUTF8"); n != 1 || v != "0" {
+			t.Errorf("PYTHONUTF8 entries=%d value=%q, want 1 entry of 0", n, v)
+		}
+	})
+	t.Run("empty PYTHONUTF8 counts as defined", func(t *testing.T) {
+		unsetenv(t, "PYTHONIOENCODING")
+		t.Setenv("PYTHONUTF8", "")
+		if n, v := get(shellEnv(), "PYTHONUTF8"); n != 1 || v != "" {
+			t.Errorf("PYTHONUTF8 entries=%d value=%q, want 1 empty entry", n, v)
+		}
+	})
+	t.Run("PYTHONIOENCODING suppresses PYTHONUTF8", func(t *testing.T) {
+		unsetenv(t, "PYTHONUTF8")
+		t.Setenv("PYTHONIOENCODING", "latin-1")
+		if n, _ := get(shellEnv(), "PYTHONUTF8"); n != 0 {
+			t.Errorf("PYTHONUTF8 added although PYTHONIOENCODING is set")
+		}
+	})
+	t.Run("key case is ignored on Windows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("environment names are case-insensitive only on Windows")
+		}
+		unsetenv(t, "PYTHONUTF8")
+		unsetenv(t, "PYTHONIOENCODING")
+		t.Setenv("PythonUtf8", "0")
+		if n, v := get(shellEnv(), "PYTHONUTF8"); n != 1 || v != "0" {
+			t.Errorf("PYTHONUTF8 entries=%d value=%q, want 1 entry of 0", n, v)
+		}
+	})
+}
+
+func TestShellRun_Windows_PythonUTF8EnvReachesChild(t *testing.T) {
+	skipIfNotWindows(t)
+	// Not parallel: changes the process environment.
+	unsetenv(t, "PYTHONUTF8")
+	unsetenv(t, "PYTHONIOENCODING")
+	out, code := runShell(t, `'PU=[' + $env:PYTHONUTF8 + ']'`, t.TempDir())
+	if code != 0 || !strings.Contains(out, "PU=[1]") {
+		t.Errorf("code=%d out=%q, want PU=[1]", code, out)
+	}
+}
+
+// Text piped from PowerShell into a native program must not start with a
+// UTF-8 BOM (EF BB BF). findstr echoes every stdin line unchanged into a
+// file through cmd's redirection, so the file's first byte is the first byte
+// PowerShell wrote to the pipe.
+func TestShellRun_Windows_PipeToNativeHasNoBOM(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	dir := t.TempDir()
+	out, code := runShell(t, `'{x}' | cmd /c 'findstr /r ".*" > piped.bin'; $b = [IO.File]::ReadAllBytes((Join-Path (Get-Location).Path 'piped.bin')); 'FIRST=' + $b[0]`, dir)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if !strings.Contains(out, "FIRST=123") {
+		t.Errorf("piped stdin does not start with '{' (123); BOM present? out=%q", out)
+	}
+}
+
+func TestShellRun_Windows_FailedCdStopsCommand(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	dir := t.TempDir()
+	// The marker is built by concatenation: PowerShell's error record echoes
+	// the source line, so a literal marker would always appear in the output.
+	for _, cmd := range []string{
+		"cd nosuchdir; 'AF' + 'TER'",
+		"Set-Location nosuchdir; 'AF' + 'TER'",
+		"Set-Location -LiteralPath nosuchdir; 'AF' + 'TER'",
+		"chdir nosuchdir; 'AF' + 'TER'",
+		"sl nosuchdir; 'AF' + 'TER'",
+		"cd nosuchdir 2>$null; 'AF' + 'TER'",
+		"$ErrorActionPreference = 'Stop'; cd nosuchdir; 'AF' + 'TER'",
+		"pushd nosuchdir; 'AF' + 'TER'",
+		"Push-Location nosuchdir -StackName s1; 'AF' + 'TER'",
+		"Push-Location nosuchdir; 'AF' + 'TER'",
+	} {
+		out, code := runShell(t, cmd, dir)
+		if code != 1 {
+			t.Errorf("%q: exit %d, want 1 (out=%q)", cmd, code, out)
+		}
+		if strings.Contains(out, "AFTER") {
+			t.Errorf("%q: statement after the failed cd ran: %q", cmd, out)
+		}
+		if !strings.Contains(cmd, "2>$null") && !strings.Contains(out, "Cannot find path") {
+			t.Errorf("%q: error message missing: %q", cmd, out)
+		}
+	}
+}
+
+func TestShellRun_Windows_FailedCdOptOutsStillWork(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	dir := t.TempDir()
+	cases := map[string][]string{
+		"try { cd nosuchdir } catch { 'CAUGHT' }; 'AFTER'":                   {"CAUGHT", "AFTER"},
+		"cd nosuchdir -ErrorAction SilentlyContinue; 'AFTER'":                {"AFTER"},
+		"cd nosuchdir -ea Ignore; 'AFTER'":                                   {"AFTER"},
+		"$ErrorActionPreference = 'SilentlyContinue'; cd nosuchdir; 'AFTER'": {"AFTER"},
+		"'nosuchdir' | Set-Location -ErrorAction SilentlyContinue; 'AFTER'":  {"AFTER"},
+		"Pop-Location; 'AFTER'":                                              {"AFTER"},
+	}
+	for cmd, wants := range cases {
+		out, code := runShell(t, cmd, dir)
+		if code != 0 {
+			t.Errorf("%q: exit %d, want 0 (out=%q)", cmd, code, out)
+		}
+		for _, w := range wants {
+			if !strings.Contains(out, w) {
+				t.Errorf("%q: output %q lacks %q", cmd, out, w)
+			}
+		}
 	}
 }
 
