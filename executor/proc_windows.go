@@ -16,9 +16,9 @@ import (
 // server, etc.) — can be killed as a single unit.
 //
 // WHY THIS EXISTS: exec.CommandContext / os.Process.Kill only ever signals
-// the ONE direct child process (powershell.exe). If that child spawns a
-// grandchild, the grandchild inherits powershell.exe's stdout/stderr pipe
-// write handles. Killing only powershell.exe does NOT close those inherited
+// the ONE direct child process (pwsh.exe). If that child spawns a
+// grandchild, the grandchild inherits pwsh.exe's stdout/stderr pipe
+// write handles. Killing only pwsh.exe does NOT close those inherited
 // handles — the grandchild still holds them open — so our stdout/stderr
 // pipes never see EOF and a naive reader loop blocks forever. A Job Object
 // with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE guarantees that closing the job
@@ -70,7 +70,7 @@ func (pt *procTree) configure(c *exec.Cmd) {}
 // returning and this call running.
 //   - A pathologically fast process could in theory spawn and exit
 //     descendants within that gap before assignment completes. In practice
-//     this window is microseconds and powershell.exe does not do
+//     this window is microseconds and pwsh.exe does not do
 //     meaningful work before we regain control here.
 //   - More subtly: attach() looks up the process purely by PID
 //     (OpenProcess(pid)). If the child has already exited and its PID has

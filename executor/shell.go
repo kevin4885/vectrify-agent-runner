@@ -87,7 +87,7 @@ var newProcTreeFn = func() (procTreeIface, error) { return newProcTree() }
 //
 // ROOT-CAUSE NOTE (read before "simplifying" this function):
 // exec.CommandContext only ever kills the ONE direct child process it
-// started (powershell.exe / bash). If that child spawns a grandchild that
+// started (pwsh.exe / bash). If that child spawns a grandchild that
 // outlives it — a background dev server, `Start-Process ... -NoNewWindow`,
 // `nohup foo &`, a detached test watcher — the grandchild inherits the
 // child's stdout/stderr pipe WRITE handles. The pipe therefore never

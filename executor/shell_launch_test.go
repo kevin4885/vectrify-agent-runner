@@ -339,6 +339,11 @@ func TestShellRun_Windows_NativeArgQuotesSurvive(t *testing.T) {
 	if _, err := exec.LookPath("python"); err != nil {
 		t.Skip("python is not on PATH; cannot verify native argument quoting without it")
 	}
+	// The Microsoft Store "python" stub is on PATH but exits non-zero without
+	// running anything; treat a python that cannot run a no-op as absent.
+	if err := exec.Command("python", "-c", "pass").Run(); err != nil {
+		t.Skip("python on PATH cannot run (Microsoft Store stub?): " + err.Error())
+	}
 	out, code := runShell(t, `python -c "import sys; print(sys.argv[1:])" 'say "hi"' '{"a":1}' ''`, t.TempDir())
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)

@@ -133,10 +133,10 @@ func main() {
 	}
 
 	log.Info("vectrify agent runner starting",
-		"version",        config.Version,
-		"platform",       config.Platform(),
+		"version", config.Version,
+		"platform", config.Platform(),
 		"workspace_root", cfg.WorkspaceRoot,
-		"allow_shell",    cfg.AllowShell,
+		"allow_shell", cfg.AllowShell,
 	)
 
 	r := runner.New(cfg, log)
