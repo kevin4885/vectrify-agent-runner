@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -75,6 +76,76 @@ func TestHandleBrowser_RejectsWhenShellDisabled(t *testing.T) {
 	// that isn't allowed to use it.
 	if len(c.msgs) != 1 {
 		t.Errorf("expected exactly 1 message (the rejection) sent, got %d: %+v", len(c.msgs), c.msgs)
+	}
+}
+
+// TestHandleShell_RejectsWhenShellDisabled verifies runner_shell is gated on
+// AllowShell inside the runner itself (not only at the API): exactly one
+// ErrorMsg is sent and the command never runs.
+func TestHandleShell_RejectsWhenShellDisabled(t *testing.T) {
+	r := newTestRunner(t, false)
+	c := &collectSends{}
+
+	tmp := t.TempDir()
+	marker := filepath.Join(tmp, "ran.txt")
+	var command string
+	if runtime.GOOS == "windows" {
+		command = "Set-Content (Join-Path '" + tmp + "' 'ran.txt') x"
+	} else {
+		command = "touch '" + marker + "'"
+	}
+
+	r.handleShell("cmd1", protocol.RawCommand{"command": command}, c.send)
+
+	if len(c.msgs) != 1 {
+		t.Fatalf("expected exactly 1 message (the rejection), got %d: %+v", len(c.msgs), c.msgs)
+	}
+	want := protocol.ErrorMsg{
+		CmdID:   "cmd1",
+		Type:    "error",
+		Message: "shell commands require allow_shell=true in config.yaml",
+		Fatal:   false,
+	}
+	got, ok := c.msgs[0].(protocol.ErrorMsg)
+	if !ok {
+		t.Fatalf("expected a protocol.ErrorMsg, got %T: %+v", c.msgs[0], c.msgs[0])
+	}
+	if got != want {
+		t.Errorf("rejection mismatch:\n got  %+v\n want %+v", got, want)
+	}
+
+	// Give a (wrongly) started process a moment to create the marker file,
+	// then confirm nothing ran.
+	time.Sleep(500 * time.Millisecond)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("marker file exists (or stat failed unexpectedly): the command ran despite allow_shell=false (err=%v)", err)
+	}
+}
+
+// TestHandleShell_RunsWhenShellEnabled verifies the gate does not block the
+// enabled path: a trivial command completes with a successful DoneMsg.
+func TestHandleShell_RunsWhenShellEnabled(t *testing.T) {
+	r := newTestRunner(t, true)
+	c := &collectSends{}
+
+	command := "echo ok"
+	if runtime.GOOS == "windows" {
+		command = "'ok'"
+	}
+	r.handleShell("cmd1", protocol.RawCommand{"command": command, "timeout_seconds": 30}, c.send)
+
+	if len(c.msgs) == 0 {
+		t.Fatal("expected messages, got none")
+	}
+	done, ok := c.msgs[len(c.msgs)-1].(protocol.DoneMsg)
+	if !ok {
+		t.Fatalf("expected the final message to be a protocol.DoneMsg, got %T: %+v", c.msgs[len(c.msgs)-1], c.msgs)
+	}
+	if !done.OK || done.ExitCode != 0 {
+		t.Errorf("expected OK=true ExitCode=0, got %+v", done)
+	}
+	if done.CmdID != "cmd1" {
+		t.Errorf("expected CmdID cmd1, got %q", done.CmdID)
 	}
 }
 
