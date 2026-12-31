@@ -26,6 +26,7 @@ import (
 
 	"vectrify/agent-runner/client"
 	"vectrify/agent-runner/config"
+	"vectrify/agent-runner/executor"
 	"vectrify/agent-runner/runner"
 	"vectrify/agent-runner/updater"
 )
@@ -117,6 +118,18 @@ func main() {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	}
+
+	// Windows needs PowerShell 7 (pwsh) on the machine PATH to run any shell
+	// command. Refuse to start without it so the problem is loud and the
+	// updater's watchdog can roll a bad install back. This sits AFTER the
+	// watchdog branch on purpose: the watchdog is the rollback supervisor and
+	// must work on a machine without pwsh. -version and -install-browsers
+	// exit even earlier.
+	if err := executor.RequireWindowsShell(); err != nil {
+		log.Error("startup check failed", "err", err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	log.Info("vectrify agent runner starting",

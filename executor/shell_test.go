@@ -124,7 +124,7 @@ func waitForPidGone(t *testing.T, pid int, bound time.Duration) bool {
 // pidRunningWindows checks whether a PID is currently an active process,
 // via `Get-Process`. Used only by Windows-only tests.
 func pidRunningWindows(pid int) bool {
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+	out, err := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
 		fmt.Sprintf("Get-Process -Id %d -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }", pid),
 	).Output()
 	if err != nil {
@@ -172,7 +172,7 @@ func TestShellRun_GrandchildOutlivesParent_DoesNotHang(t *testing.T) {
 
 	// Spawn a grandchild that sleeps for 25s — far longer than the timeout
 	// given to Run below. -NoNewWindow makes it inherit console handles
-	// (including the stdout/stderr pipes powershell.exe itself inherited
+	// (including the stdout/stderr pipes pwsh.exe itself inherited
 	// from us), which is exactly the inherited-handle mechanism that causes
 	// the leak if the whole tree isn't killed.
 	//
@@ -185,7 +185,7 @@ func TestShellRun_GrandchildOutlivesParent_DoesNotHang(t *testing.T) {
 	// rather than a fast-exiting parent (that scenario is covered by
 	// TestShellRun_KillsBackgroundProcess_EvenOnSuccess instead).
 	cmd := fmt.Sprintf(
-		`$p = Start-Process powershell -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
+		`$p = Start-Process pwsh -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
 			`$p.Id | Out-File -FilePath '%s' -Encoding ascii; `+
 			`Start-Sleep -Seconds 25`,
 		pidFile,
@@ -322,7 +322,7 @@ func TestShellRun_KillsWholeProcessTree(t *testing.T) {
 	pidFile := filepath.Join(dir, "grandchild.pid")
 
 	cmd := fmt.Sprintf(
-		`$p = Start-Process powershell -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
+		`$p = Start-Process pwsh -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
 			`$p.Id | Out-File -FilePath '%s' -Encoding ascii; `+
 			`Start-Sleep -Seconds 25`,
 		pidFile,
@@ -384,7 +384,7 @@ func TestShellRun_KillsBackgroundProcess_EvenOnSuccess(t *testing.T) {
 	// This command exits immediately (no timeout involved) after launching
 	// a detached long-running grandchild.
 	cmd := fmt.Sprintf(
-		`$p = Start-Process powershell -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
+		`$p = Start-Process pwsh -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 25') -NoNewWindow -PassThru; `+
 			`$p.Id | Out-File -FilePath '%s' -Encoding ascii; `+
 			`exit 0`,
 		pidFile,
@@ -468,13 +468,13 @@ func TestShellRun_EscapedDescendant_ForcedAfterGrace(t *testing.T) {
 	// Spawn a grandchild that inherits the pipe write handle, exactly like
 	// the other grandchild tests — but this time tree.kill() (which would
 	// normally kill it) is a no-op. Note that ctx's default Cancel still
-	// kills the DIRECT child (powershell.exe) independently of tree.kill(),
+	// kills the DIRECT child (pwsh.exe) independently of tree.kill(),
 	// so the direct child dies right on schedule; what must NOT happen is
 	// the pipe reaching EOF because of that alone — it can't, since the
 	// grandchild (with kill() neutered) still holds the write handle open.
 	// The only way Run can still return is via the graceC branch.
 	cmd := fmt.Sprintf(
-		`$p = Start-Process powershell -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 30') -NoNewWindow -PassThru; `+
+		`$p = Start-Process pwsh -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 30') -NoNewWindow -PassThru; `+
 			`$p.Id | Out-File -FilePath '%s' -Encoding ascii; `+
 			`Start-Sleep -Seconds 30`,
 		pidFile,
@@ -508,7 +508,7 @@ func TestShellRun_EscapedDescendant_ForcedAfterGrace(t *testing.T) {
 	// not a workaround for an actual orphan.
 	if pid, err := strconv.Atoi(pidStr); err == nil {
 		t.Cleanup(func() {
-			_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+			_ = exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
 				fmt.Sprintf("Stop-Process -Id %d -Force -ErrorAction SilentlyContinue", pid)).Run()
 		})
 	}

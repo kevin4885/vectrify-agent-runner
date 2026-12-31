@@ -53,7 +53,8 @@ vectrify-agent-runner/
 │   ├── file_transfer.go   File transfer via presigned S3 URLs (download runner←S3, upload runner→S3)
 │   ├── shell.go           Shell execution (bash/PowerShell) + structured git operations
 │   ├── shell_launch.go    Single launcher for shell.go AND process.go: bash -c, or (Windows) a constant
-│   │                      PowerShell bootstrap that reads the command from a temp file — see "Shell launch" below
+│   │                      pwsh (PowerShell 7) bootstrap that reads the command from a temp file — see "Shell launch" below
+│   ├── shell_require.go   RequireWindowsShell(): startup check that pwsh is on PATH (called from main.go)
 │   └── browser.go         Playwright-driven browser automation (opt-in, see "Browser automation" below)
 ├── updater/
 │   ├── updater.go         Background auto-update loop: checks for a new release every 5 min (configurable), downloads +
@@ -93,7 +94,7 @@ vectrify-agent-runner/
 | Logging | log/slog (stdlib, structured JSON/text) |
 | Windows Service | golang.org/x/sys/windows/svc |
 | Shell (Linux/macOS) | bash -c "..." |
-| Shell (Windows) | powershell -NoProfile -NonInteractive -Command "..." |
+| Shell (Windows) | pwsh -NoProfile -NonInteractive -Command "..." (PowerShell 7, required on the machine PATH) |
 | Browser automation | github.com/mxschmitt/playwright-go (opt-in, see below) |
 | Stealth evasions | vendored `executor/stealth.min.js` (sourced from jonfriesen/playwright-go-stealth, not a Go dependency — see below) |
 
@@ -202,9 +203,10 @@ All messages are JSON over the WebSocket.
   explicitly stopped (safety net for a forgotten `stop`, not a normal code
   path — see "Background processes" below for the intended lifecycle).
 - Actions: `start` (`command` interpreted the same way `shell`'s `command`
-  is — `bash -c` / `powershell -Command`; `working_dir` defaults to
+  is — `bash -c` / `pwsh -Command`; `working_dir` defaults to
   `workspace_root`; fails fast if the process exits with a non-zero code
-  within ~300ms of starting, e.g. a bad executable or syntax error — a
+  within ~1.5s of starting (`startGrace`; `Start` returns as soon as the
+  process exits, otherwise it waits the full window), e.g. a bad executable or syntax error — a
   process that starts fine and exits later, even seconds later, is not a
   `start`-time error), `stop` (kills the whole tracked process tree if the
   tracker attached successfully, otherwise just the direct child; idempotent
@@ -423,11 +425,24 @@ for how this is described to the LLM.
 ## Shell launch (`executor/shell_launch.go`) — read before touching how commands start
 
 `Shell.Run` (runner_shell) and `ProcessManager.Start` (runner_process) both call
-`shellInvocation(command)`; never build a `powershell`/`bash` `exec.Cmd` anywhere else.
+`shellInvocation(command)`; never build a `pwsh`/`bash` `exec.Cmd` anywhere else.
 
+- **Requirements (Windows):** PowerShell 7 (`pwsh`) must be on the **machine** PATH. The
+  runner service runs with the machine PATH only (no user PATH; `install.ps1` never sets
+  one), so a user-only install is invisible to it. `winShellExe = "pwsh"` is the single
+  constant used by the launcher and the check. There is **no fallback** to Windows
+  PowerShell 5.1. At startup `main.go` calls `executor.RequireWindowsShell()` (after the
+  watchdog branch, before the "starting" log); if `pwsh` is missing it logs
+  `startup check failed`, prints the install hint to stderr and exits 1. `-version`,
+  `-install-browsers` and the watchdog exit/branch earlier on purpose (the updater smoke-tests
+  with `-version`, and the watchdog must be able to roll a bad install back). Install:
+  `winget install --id Microsoft.PowerShell --source winget --scope machine`, then restart the
+  service. The tests need `pwsh` too (and `python` for `NativeArgQuotesSurvive`, skipped without it).
+- **Tests:** from the repo root, `go vet ./... ; go test ./... -count=1` (Windows tests run
+  only locally; CI only cross-builds).
 - **Unix:** `bash -c <command>`, unchanged.
 - **Windows:** the command is written verbatim (UTF-8, no BOM) to
-  `%TEMP%\vectrify-runner-scripts\cmd-*.txt`; powershell is started with a constant
+  `%TEMP%\vectrify-runner-scripts\cmd-*.txt`; pwsh is started with a constant
   `-Command` bootstrap that contains **no double quotes**, reads the file, deletes it, and
   dot-sources the text. The user's text therefore never goes through Go argv escaping or
   PowerShell's command-line re-parse (which mangled quote/backslash sequences), and there
@@ -438,19 +453,19 @@ for how this is described to the LLM.
   best-effort: it is printed when the command parses; on a syntax error PowerShell reports the
   error before anything runs, so the note is absent, and the runner log still carries the
   warning (logged via the caller's `*slog.Logger`; nil falls back to `slog.Default()`). If the
-  staged file is missing/unreadable when powershell starts, nothing runs, stderr gets
+  staged file is missing/unreadable when pwsh starts, nothing runs, stderr gets
   `runner: command file unreadable: <message>` and the exit code is 1 (never a silent 0).
-  Leftover files (powershell killed before reading)
+  Leftover files (pwsh killed before reading)
   are swept after 1 h.
 - **Why not `-EncodedCommand` / `-File`** (both were tried): `-EncodedCommand` leaks
-  `#< CLIXML` blobs onto stderr in PS 5.1 and is capped near 16k chars; `-File` changes
+  `#< CLIXML` blobs onto stderr and is capped near 16k chars; `-File` changes
   exit-code semantics (a failing last statement stops giving exit 1). The bootstrap
   appends `;$global:__vecOk = $?` to the script and exits 1 if it is false, which
   reproduces `-Command` semantics exactly (covered by `TestShellRun_Windows_ExitCodeSemantics`).
 - **Preamble also:** forces UTF-8 console I/O; defaults `Get-Content` / `Select-String` to
   `-Encoding UTF8` (BOM-less files no longer turn em dashes into mojibake; an explicit
-  `-Encoding` still wins; write-side defaults are deliberately untouched because PS 5.1
-  `UTF8` writes a BOM); replaces `Set-/Push-/Pop-Location` with `ProxyCommand`-generated
+  `-Encoding` still wins; write-side defaults are deliberately untouched — pwsh 7 already
+  writes BOM-less UTF-8); replaces `Set-/Push-/Pop-Location` with `ProxyCommand`-generated
   proxies that also set `[Environment]::CurrentDirectory`, so relative `[IO.File]::*` paths
   follow `cd`; and widens the host buffer to 1024x3000 (`winHostWidth`, try/catch-guarded).
   The redirected host otherwise reports 99 columns and hard-wraps `Select-String` matches,
@@ -464,7 +479,11 @@ for how this is described to the LLM.
   = the runner's environment + `NO_COLOR=1` unless `NO_COLOR` is already defined (any case,
   even empty — the user's value wins). `FORCE_COLOR` is never set (some tools treat any
   value as "force colour on"). Any new `exec.Cmd` for a shell child must use it too.
-- Windows PowerShell 5.1 only. If `pwsh` support is ever added, re-verify the bootstrap.
+- **Immediate-exit window:** `ProcessManager.Start` waits up to `startGrace` (1.5 s) for the
+  process to exit (via `managedProcess.closed`) so a bad command is reported as a Start error;
+  an immediate exit returns at once, a process that stays up costs the full window.
+- PowerShell 7 only (no 5.1 fallback). Any change to the bootstrap or preamble must be
+  re-verified under pwsh with the full executor suite.
 
 ## Building
 
