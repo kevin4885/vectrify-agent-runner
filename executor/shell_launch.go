@@ -8,22 +8,23 @@ package executor
 //
 // Unix: `bash -c <command>` — unchanged.
 //
-// Windows (Windows PowerShell 5.1): the user's command is NOT passed on the
-// powershell command line. Doing so means it travels through Go's
-// argv-escaping and then PowerShell's own command-line re-parsing, and
-// quote / backslash sequences in the user's text can be mangled or break
-// the parse of the whole command. Instead:
+// Windows (PowerShell 7, `pwsh`, required on the machine PATH — see
+// RequireWindowsShell): the user's command is NOT passed on the pwsh command
+// line. Doing so means it travels through Go's argv-escaping and then
+// PowerShell's own command-line re-parsing, and quote / backslash sequences
+// in the user's text can be mangled or break the parse of the whole
+// command. Instead:
 //
 //  1. the command is written verbatim (UTF-8, no BOM) to a private temp file
-//  2. powershell is started with a short, constant bootstrap (-Command)
+//  2. pwsh is started with a short, constant bootstrap (-Command)
 //     that contains NO double quotes, so there is nothing to mis-escape
 //  3. the bootstrap reads the file, deletes it, and dot-sources the text
 //     as a script block in the global scope
 //
-// Why not -EncodedCommand: on PowerShell 5.1 it emits `#< CLIXML` blobs on
-// stderr (progress/error streams are serialised), is capped near 16k
+// Why not -EncodedCommand: it emits `#< CLIXML` blobs on stderr
+// (progress/error streams are serialised), is capped near 16k
 // characters by the CreateProcess command-line limit, and base64-UTF16
-// powershell invocations are a classic antivirus heuristic.
+// shell invocations are a classic antivirus heuristic.
 //
 // Why not -File: -File changes exit-code semantics (a failing last statement
 // no longer yields exit code 1). The bootstrap preserves the exact
@@ -43,7 +44,7 @@ package executor
 //     has no BOM, turning UTF-8 em dashes into mojibake. They now default to
 //     -Encoding UTF8 (files with a BOM are still detected; an explicit
 //     -Encoding still wins). Write-side defaults are deliberately NOT
-//     changed: UTF8 on PowerShell 5.1 writes a BOM.
+//     changed (PowerShell 7 already writes BOM-less UTF-8 by default).
 //   - Console input/output encoding is forced to BOM-less UTF-8, so text
 //     piped into native programs carries no BOM.
 //   - A failed cd / Set-Location / Push-Location stops the command (exit 1)
@@ -60,14 +61,19 @@ import (
 	"time"
 )
 
+// winShellExe is the Windows shell binary, resolved through the machine PATH
+// (the runner service has no user PATH). Used by buildShellInvocation and by
+// RequireWindowsShell so the launch and the startup check can never disagree.
+const winShellExe = "pwsh"
+
 // winUTF8Preamble forces UTF-8 for console I/O so Unicode in file content
 // (em dashes, box drawing, ...) is not mangled by the system code page.
 //
 // The encodings are BOM-less (UTF8Encoding $false). [System.Text.Encoding]::UTF8
-// carries a BOM preamble, and PowerShell 5.1 writes $OutputEncoding's preamble
-// at the start of every pipe into a native program, so
-// `'{"a":1}' | python -c "json.load(sys.stdin)"` received EF BB BF first and
-// failed to parse.
+// carries a BOM preamble, and a shell that writes $OutputEncoding's preamble
+// at the start of every pipe into a native program (Windows PowerShell 5.1
+// did) made `'{"a":1}' | python -c "json.load(sys.stdin)"` receive EF BB BF
+// first and fail to parse. Kept under pwsh so the encoding stays explicit.
 const winUTF8Preamble = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; " +
 	"$OutputEncoding = New-Object System.Text.UTF8Encoding $false; "
 
@@ -128,7 +134,7 @@ const winPreamble = winUTF8Preamble + winHostWidth + winReadDefaults + winLocati
 // deletes it, then dot-sources the text. The trailing `;$global:... = $?`
 // appended to the script text records whether the user's LAST statement
 // succeeded, and the final `if` turns that into exit code 1 — exactly what
-// `powershell -Command` does natively.
+// `pwsh -Command` does natively.
 //
 // The file read is wrapped too: if the file is missing or unreadable nothing
 // runs, stderr says so and the exit code is 1 (rather than a silent exit 0,
@@ -187,7 +193,7 @@ func shellEnv() []string {
 }
 
 // scriptFilePrefix / staleScriptAge: command files are normally deleted by
-// the bootstrap within milliseconds. A file only survives if powershell was
+// the bootstrap within milliseconds. A file only survives if pwsh was
 // killed before reading it; those are swept when the next one is written.
 const (
 	scriptFilePrefix = "cmd-"
@@ -202,7 +208,7 @@ var shellScriptDir = func() string {
 
 // shellInvocation returns the executable, its arguments, and a cleanup func
 // for running command through the platform shell. cleanup is idempotent and
-// only removes a command file that powershell has not already consumed; it
+// only removes a command file that pwsh has not already consumed; it
 // is safe to call after the process has finished. ProcessManager must NOT
 // call it after a successful Start (the file may not have been read yet) —
 // the bootstrap deletes the file itself, and leftovers are swept.
@@ -230,11 +236,11 @@ func buildShellInvocation(goos, command, scriptDir string, log *slog.Logger) (st
 		// rather than failing a command that would have worked, and say so
 		// on stderr so the agent knows quoting / error positions may differ.
 		log.Warn("shell: could not stage command file; running command inline", "error", err)
-		return "powershell", append(base, winInlineNoteCmd+winPreamble+command), noop
+		return winShellExe, append(base, winInlineNoteCmd+winPreamble+command), noop
 	}
 
 	bootstrap := winPreamble + fmt.Sprintf(winBootstrapFmt, strings.ReplaceAll(path, "'", "''"))
-	return "powershell", append(base, bootstrap), func() { _ = os.Remove(path) }
+	return winShellExe, append(base, bootstrap), func() { _ = os.Remove(path) }
 }
 
 // writeCommandScript stores command as UTF-8 (no BOM) in a new file under

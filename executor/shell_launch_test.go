@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,12 +34,12 @@ func TestBuildShellInvocation_Windows_CommandNeverOnCommandLine(t *testing.T) {
 	name, args, cleanup := buildShellInvocation("windows", command, dir, nil)
 	defer cleanup()
 
-	if name != "powershell" {
-		t.Fatalf("name = %q, want powershell", name)
+	if name != "pwsh" {
+		t.Fatalf("name = %q, want pwsh", name)
 	}
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "say") {
-		t.Errorf("user command leaked onto the powershell command line: %q", joined)
+		t.Errorf("user command leaked onto the pwsh command line: %q", joined)
 	}
 	// The whole point: the bootstrap has no double quotes, so no argv
 	// escaping layer can mangle it.
@@ -81,8 +83,8 @@ func TestBuildShellInvocation_Windows_FallsBackToInlineWhenDirUnwritable(t *test
 	}
 	name, args, cleanup := buildShellInvocation("windows", "Write-Output 'inline'", filepath.Join(blocker, "sub"), nil)
 	defer cleanup()
-	if name != "powershell" {
-		t.Fatalf("name = %q", name)
+	if name != "pwsh" {
+		t.Fatalf("name = %q, want pwsh", name)
 	}
 	if !strings.HasSuffix(args[len(args)-1], "Write-Output 'inline'") {
 		t.Errorf("fallback should pass the command inline, got %q", args[len(args)-1])
@@ -190,7 +192,7 @@ func TestShellRun_Windows_VeryLongCommand(t *testing.T) {
 	}
 }
 
-// Exit-code semantics must match `powershell -Command` exactly.
+// Exit-code semantics must match `pwsh -Command` exactly.
 func TestShellRun_Windows_ExitCodeSemantics(t *testing.T) {
 	skipIfNotWindows(t)
 	t.Parallel()
@@ -297,9 +299,68 @@ func TestShellRun_Windows_GetContentDefaultsToUTF8(t *testing.T) {
 		}
 	}
 	// An explicit -Encoding still wins over the default.
-	out, _ := runShell(t, "Get-Content u.txt -Encoding Byte -TotalCount 1", dir)
+	out, _ := runShell(t, "Get-Content u.txt -AsByteStream -TotalCount 1", dir)
 	if !strings.Contains(out, "97") {
-		t.Errorf("explicit -Encoding Byte not honoured: %q", out)
+		t.Errorf("explicit -AsByteStream not honoured: %q", out)
+	}
+	// An explicit -Encoding must still win over the UTF8 default: reading the
+	// UTF-8 file as Latin1 turns the e-acute (C3 A9) into two characters.
+	out, _ = runShell(t, "Get-Content u.txt -Encoding Latin1", dir)
+	if strings.Contains(out, "caf\u00e9") || !strings.Contains(out, "caf\u00c3\u00a9") {
+		t.Errorf("explicit -Encoding Latin1 not honoured over the UTF8 default: %q", out)
+	}
+}
+
+// The Windows shell is PowerShell 7+, not Windows PowerShell 5.1.
+func TestShellRun_Windows_PwshIsTheShell(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	out, code := runShell(t, `'MAJOR=' + $PSVersionTable.PSVersion.Major`, t.TempDir())
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	m := regexp.MustCompile(`MAJOR=(\d+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no MAJOR=<n> in output %q", out)
+	}
+	if major, _ := strconv.Atoi(m[1]); major < 7 {
+		t.Errorf("PowerShell major version = %d, want >= 7 (out=%q)", major, out)
+	}
+}
+
+// Quotes and empty strings in native-command arguments must arrive intact.
+// python is used rather than `cmd /c echo`: pwsh 7's default
+// $PSNativeCommandArgumentPassing = 'Windows' keeps the legacy quoting for
+// cmd.exe / .bat / .cmd / msiexec / cscript / wscript, so a cmd-based
+// assertion would test the old path rather than the new one.
+func TestShellRun_Windows_NativeArgQuotesSurvive(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python is not on PATH; cannot verify native argument quoting without it")
+	}
+	out, code := runShell(t, `python -c "import sys; print(sys.argv[1:])" 'say "hi"' '{"a":1}' ''`, t.TempDir())
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	want := `['say "hi"', '{"a":1}', '']`
+	if !strings.Contains(out, want) {
+		t.Errorf("native args mangled: out=%q, want it to contain %s", out, want)
+	}
+}
+
+// `&&` (pipeline chain operator) is PowerShell 7 syntax; it must parse and run.
+func TestShellRun_Windows_AndAndWorks(t *testing.T) {
+	skipIfNotWindows(t)
+	t.Parallel()
+	out, code := runShell(t, `cmd /c exit 0 && 'ran'`, t.TempDir())
+	if code != 0 || !strings.Contains(out, "ran") {
+		t.Errorf("&& chain failed: code=%d out=%q", code, out)
+	}
+	// The right side must NOT run when the left side fails.
+	out, _ = runShell(t, `cmd /c exit 1 && 'should-not-run'`, t.TempDir())
+	if strings.Contains(out, "should-not-run") {
+		t.Errorf("&& ran its right side after a failing left side: %q", out)
 	}
 }
 

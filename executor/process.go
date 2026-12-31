@@ -57,6 +57,11 @@ const (
 	processLogCloseWait = 5 * time.Second
 )
 
+// startGrace is how long ProcessManager.Start waits for a just-launched
+// process to exit before reporting it as started. A var so tests can shorten
+// it.
+var startGrace = 1500 * time.Millisecond
+
 // managedProcess tracks one detached process this runner started.
 type managedProcess struct {
 	id         string
@@ -235,7 +240,7 @@ func processLogDir() string {
 }
 
 // Start launches command (interpreted the same way runner_shell interprets
-// its command string — bash -c on Unix, powershell -Command on Windows) in
+// its command string — bash -c on Unix, pwsh -Command on Windows) in
 // workingDir (defaults to workspaceRoot), detached from this call's own
 // lifetime: the process keeps running after Start returns, until Stop is
 // called, the max-age reaper reaps it, or the runner shuts down.
@@ -358,15 +363,22 @@ func (m *ProcessManager) Start(id, command, workingDir string) (ProcessInfo, err
 
 	go m.waitForExit(mp)
 
-	// Brief grace period to catch a command that fails immediately (bad
+	// Grace period to catch a command that fails immediately (bad
 	// executable, permission denied at exec time on Unix, a typo'd
 	// sub-command under bash -c/-Command) so Start reports that as an
 	// error instead of "started successfully" for a process that was
 	// already dead by the time the caller's next tool call checks on it.
+	// Waits for the process to exit (mp.closed) for at most startGrace, so
+	// an immediate exit returns as soon as it happens while a process that
+	// stays up costs the full window. pwsh plus the bootstrap preamble can
+	// take well over 300 ms to start, hence 1.5 s.
 	// Anything that survives this long is reported as started — a command
 	// that runs for a while and fails later is not a Start-time error, the
 	// same way a real dev server crashing five minutes in isn't either.
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-mp.closed:
+	case <-time.After(startGrace):
+	}
 	info := mp.snapshot()
 	if !info.Running && info.ExitCode != 0 {
 		// Only a non-zero immediate exit is treated as a Start-time error

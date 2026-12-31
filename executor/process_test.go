@@ -198,6 +198,53 @@ func TestProcessManager_StartOfInvalidExecutableFails(t *testing.T) {
 	}
 }
 
+// Start must return as soon as the process exits, not sit out the whole grace
+// window: with a 10s window an immediate failure must still come back fast.
+func TestProcessManager_StartReturnsEarlyOnImmediateExit(t *testing.T) {
+	orig := startGrace
+	startGrace = 10 * time.Second
+	t.Cleanup(func() { startGrace = orig })
+	m, _ := newTestProcessManager(t, 5, time.Hour)
+
+	begin := time.Now()
+	_, err := m.Start("p1", quickExitCommand("boom", 3), "")
+	elapsed := time.Since(begin)
+	if err == nil {
+		t.Fatalf("Start() with an immediately failing command should return an error")
+	}
+	if elapsed >= 8*time.Second {
+		t.Errorf("Start() took %v with a 10s grace window; it must return when the process exits", elapsed)
+	}
+}
+
+// A command that stays up must be reported as started (Running=true) once the
+// grace window (startGrace, 1.5s) elapses, and Start must not block longer
+// than that window plus launch overhead.
+func TestProcessManager_StartOfLongerRunningCommandSucceedsWithinGrace(t *testing.T) {
+	m, _ := newTestProcessManager(t, 5, time.Hour)
+
+	cmd := "sleep 3"
+	if runtime.GOOS == "windows" {
+		cmd = "Start-Sleep 3"
+	}
+	begin := time.Now()
+	info, err := m.Start("p1", cmd, "")
+	elapsed := time.Since(begin)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if !info.Running {
+		t.Errorf("Start() reported Running=false for a command that sleeps 3s: %+v", info)
+	}
+	if elapsed >= 2*time.Second {
+		t.Errorf("Start() took %v, want under 2s (grace window is %v)", elapsed, startGrace)
+	}
+	if elapsed < startGrace-200*time.Millisecond {
+		t.Errorf("Start() took only %v for a command that is still running; it should wait out the %v grace window", elapsed, startGrace)
+	}
+	m.Stop("p1")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Logs
 // ─────────────────────────────────────────────────────────────────────────────
@@ -263,13 +310,13 @@ func TestProcessManager_ListReflectsNaturalExit(t *testing.T) {
 	m, _ := newTestProcessManager(t, 5, time.Hour)
 
 	// This command survives Start's own immediate-exit detection window
-	// (300ms) but exits shortly after, so List (a separate, later call)
+	// (1.5s) but exits shortly after, so List (a separate, later call)
 	// observes it having already exited on its own.
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "Start-Sleep -Milliseconds 500; exit 7"
+		cmd = "Start-Sleep -Milliseconds 2500; exit 7"
 	} else {
-		cmd = "sleep 0.5; exit 7"
+		cmd = "sleep 2.5; exit 7"
 	}
 	info, err := m.Start("p1", cmd, "")
 	if err != nil {
@@ -279,7 +326,7 @@ func TestProcessManager_ListReflectsNaturalExit(t *testing.T) {
 		t.Fatalf("Start() reported the process as already exited within its own detection window; test needs a longer delay")
 	}
 
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(2500 * time.Millisecond)
 
 	list := m.List()
 	if len(list) != 1 {
