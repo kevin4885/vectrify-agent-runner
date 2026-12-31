@@ -163,7 +163,20 @@ func (r *Runner) handleFileOp(cmdID string, raw protocol.RawCommand, send func(i
 
 // ── Shell ──────────────────────────────────────────────────────────────────────
 
+// handleShell runs a shell command and streams its output. It is gated on
+// cfg.AllowShell like handleBrowser and handleProcess: when disabled it sends
+// exactly one ErrorMsg and starts no process. The gate is the first statement,
+// before any parsing of raw or any goroutine start.
 func (r *Runner) handleShell(cmdID string, raw protocol.RawCommand, send func(interface{})) {
+	if !r.cfg.AllowShell {
+		send(protocol.ErrorMsg{
+			CmdID: cmdID, Type: "error",
+			Message: "shell commands require allow_shell=true in config.yaml",
+			Fatal:   false,
+		})
+		return
+	}
+
 	cmd, _ := raw["command"].(string)
 	workingDir, _ := raw["working_dir"].(string)
 	timeout := protocol.Int(raw["timeout_seconds"])

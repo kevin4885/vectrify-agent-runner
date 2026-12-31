@@ -698,7 +698,7 @@ has to go right for two attempts to never collide on the same file.
 ## Security invariants
 
 1. **Path containment** — `executor/file_ops.go` rejects any path outside `workspace_root` before reading or writing. No exceptions.
-2. **Shell gating** — `runner_shell` commands are blocked at the API level if `allow_shell=false`; the runner also checks before executing.
+2. **Shell gating** — `runner_shell`, `runner_process` and `runner_browser` commands are blocked at the API level if `allow_shell=false`; the runner also checks `cfg.AllowShell` itself before executing (`handleShell`, `handleProcess`, `handleBrowser`).
 3. **Outbound-only networking** — the runner makes no inbound connections; only the one outbound WebSocket to the API.
 4. **No privilege escalation** — run as a regular user, never root/admin. On macOS
    and Linux the daemon runs as the user who invoked the installer (via `sudo`),
